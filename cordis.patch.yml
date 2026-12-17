@@ -1,0 +1,13 @@
+# dsh-offload-store plugin configuration
+
+# Threshold (characters) to trigger offload. Zero means never offload.
+offload.threshold: 16384
+
+# Number of lines to show in stub. Zero means don't show lines.
+stub.lines: 20
+
+# Storage directory for the SQLite DB. <cwd>/.dsh-offload by default.
+store.dir: <cwd>/.dsh-offload
+
+# DB filename under store.dir.
+store.db: store.db

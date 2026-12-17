@@ -1,0 +1,37 @@
+{
+  "name": "dsh-offload-store",
+  "version": "0.1.0",
+  "description": "DSH plugin: offload huge tool outputs to local searchable DB. Auto-inject stub, keep full content for offload_search/offload_read.",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "demo.mjs",
+    "cordis.patch.yml",
+    "test/*.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "offload",
+    "storage",
+    "searchable"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wangyaofenghist/dsh-offload-store.git"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "^0.1.0-rc.6"
+  },
+  "scripts": {
+    "test": "node --test test/*.mjs",
+    "demo": "node demo.mjs"
+  }
+}
