@@ -6,6 +6,7 @@
   "main": "index.js",
   "files": [
     "index.js",
+    "store.js",
     "demo.mjs",
     "cordis.patch.yml",
     "test/*.mjs"

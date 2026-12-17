@@ -1,219 +1,73 @@
-#!/usr/bin/env node
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openStore, shouldOffload, buildStub } from '../store.js'
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'url'
-import { DatabaseSync } from 'node:sqlite'
+const bigText = Array.from({ length: 3000 }, (_, i) => `line ${i}: hello world`).join('\n')
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
+function tempStore(options = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'offload-test-'))
+  const store = openStore({ dir, threshold: 100, ...options })
+  return { store, cleanup: () => { store.close(); rmSync(dir, { recursive: true, force: true }) } }
+}
 
-async function testThreshold() {
-  console.log('[test] testThreshold...')
+test('shouldOffload respects the threshold and disables at zero', () => {
+  assert.equal(shouldOffload('x'.repeat(99), 100), false)
+  assert.equal(shouldOffload('x'.repeat(101), 100), true)
+  assert.equal(shouldOffload('x'.repeat(1_000_000), 0), false)
+})
 
-  const storeDir = join(process.cwd(), '.dsh-offload-test')
-  const dbFile = join(storeDir, 'test.db')
+test('buildStub shows the head, the size, and how to retrieve', () => {
+  const stub = buildStub({ id: 'abcd1234', tool: 'bash', text: bigText, stubLines: 5 })
+  assert.match(stub, /offloaded abcd1234/)
+  assert.match(stub, /bash/)
+  assert.match(stub, /line 0: hello world/)
+  assert.match(stub, /line 4: hello world/)
+  assert.doesNotMatch(stub, /line 5: hello world/)
+  assert.match(stub, /offload_search/)
+  assert.match(stub, /offload_read\("abcd1234"/)
+})
 
-  await mkdir(storeDir, { recursive: true })
-
-  const db = new DatabaseSync(dbFile)
-
+test('offload, search, and read round-trip exactly', () => {
+  const { store, cleanup } = tempStore()
   try {
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS offloads (
-        id TEXT PRIMARY KEY,
-        tool TEXT NOT NULL,
-        args TEXT NOT NULL,
-        cwd TEXT,
-        timestamp INTEGER NOT NULL,
-        text TEXT NOT NULL,
-        char_count INTEGER NOT NULL,
-        stub TEXT
-      )
-    `)
+    const offloaded = store.offload({ tool: 'bash', args: { command: 'test' }, cwd: '/tmp', text: bigText })
+    assert.equal(offloaded.charCount, bigText.length)
 
-    await db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS offloads_fts USING fts5(
-        id, tool, args, text, content='offloads', content_rowid='rowid'
-      )
-    `)
+    const found = store.search('line 2999')
+    assert.equal(found.length, 1)
+    assert.equal(found[0].id, offloaded.id)
+    assert.match(found[0].snippet, /line 2999/)
 
-    const smallText = 'short text'
-    const largeText = 'a'.repeat(16385)
+    const head = store.read(offloaded.id, 0, 200)
+    assert.equal(head.text, bigText.split('\n').slice(0, 200).join('\n'))
+    assert.equal(head.totalLines, 3000)
 
-    const id = Math.random().toString(36).slice(2, 10)
-
-    await db.prepare('INSERT INTO offloads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, 'test', '{}', process.cwd(), Date.now(), smallText, smallText.length, 'stub')
-
-    await db.prepare('INSERT INTO offloads_fts VALUES (?, ?, ?, ?)').run(id, 'test', '{}', smallText)
-
-    const rows = db.prepare('SELECT * FROM offloads').all()
-
-    console.assert(rows.length === 1, `Expected 1 row, got ${rows.length}`)
-
-    const largeRow = db.prepare('SELECT id FROM offloads_fts WHERE offloads_fts MATCH ? ORDER BY rank LIMIT 1').get('a')
-
-    console.assert(largeRow?.id === id, `Expected id ${id}, got ${largeRow?.id}`)
-
-    console.log('[test] testThreshold passed')
+    const tail = store.read(offloaded.id, 2990, 20)
+    assert.match(tail.text, /line 2999: hello world/)
+    assert.equal(tail.offset + tail.returned, 3000)
   } finally {
-    db.close()
+    cleanup()
   }
-}
+})
 
-async function testStubGeneration() {
-  console.log('[test] testStubGeneration...')
-
-  const storeDir = join(process.cwd(), '.dsh-offload-test')
-  const dbFile = join(storeDir, 'test.db')
-
-  const db = new DatabaseSync(dbFile)
-
+test('search with no match returns an empty list', () => {
+  const { store, cleanup } = tempStore()
   try {
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS offloads (
-        id TEXT PRIMARY KEY,
-        tool TEXT NOT NULL,
-        args TEXT NOT NULL,
-        cwd TEXT,
-        timestamp INTEGER NOT NULL,
-        text TEXT NOT NULL,
-        char_count INTEGER NOT NULL,
-        stub TEXT
-      )
-    `)
-
-    await db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS offloads_fts USING fts5(
-        id, tool, args, text, content='offloads', content_rowid='rowid'
-      )
-    `)
-
-    const text = 'line1\nline2\nline3\n'.repeat(100)
-    const stubLines = text.split('\n').slice(0, 20).join('\n')
-    const stub = `[offload test: test produces ${text.length} chars, following are first ${stubLines.length} lines]\n${stubLines}\n全文已存，用 offload_search("关键词") 或 offload_read("test-id", offset, limit) 取回`
-
-    console.assert(stub.includes('[offload test:'), 'Stub should contain offload prefix')
-    console.assert(stub.includes('chars'), 'Stub should mention character count')
-    console.assert(stub.includes('全文已存'), 'Stub should mention full text stored')
-    console.assert(stub.includes('offload_search'), 'Stub should mention offload_search command')
-
-    console.log('[test] testStubGeneration passed')
+    store.offload({ tool: 'bash', args: {}, cwd: '/tmp', text: bigText })
+    assert.deepEqual(store.search('nothing-matches-this-token'), [])
   } finally {
-    db.close()
+    cleanup()
   }
-}
+})
 
-async function testSearchReadRoundtrip() {
-  console.log('[test] testSearchReadRoundtrip...')
-
-  const storeDir = join(process.cwd(), '.dsh-offload-test')
-  const dbFile = join(storeDir, 'test.db')
-
-  await mkdir(storeDir, { recursive: true })
-
-  const db = new DatabaseSync(dbFile)
-
+test('read of an unknown id throws, so the plugin can fail open', () => {
+  const { store, cleanup } = tempStore()
   try {
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS offloads (
-        id TEXT PRIMARY KEY,
-        tool TEXT NOT NULL,
-        args TEXT NOT NULL,
-        cwd TEXT,
-        timestamp INTEGER NOT NULL,
-        text TEXT NOT NULL,
-        char_count INTEGER NOT NULL,
-        stub TEXT
-      )
-    `)
-
-    await db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS offloads_fts USING fts5(
-        id, tool, args, text, content='offloads', content_rowid='rowid'
-      )
-    `)
-
-    const id = 'test-' + Date.now()
-    const originalText = 'searchable content for testing\n' + 'more content\n'.repeat(50)
-
-    await db.prepare('INSERT INTO offloads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, 'grep', JSON.stringify(['pattern']), process.cwd(), Date.now(), originalText, originalText.length, 'stub')
-
-    await db.prepare('INSERT INTO offloads_fts VALUES (?, ?, ?, ?)').run(id, 'grep', JSON.stringify(['pattern']), originalText)
-
-    const searchRows = db.prepare('SELECT id FROM offloads_fts WHERE offloads_fts MATCH ? ORDER BY rank LIMIT 5').all('searchable')
-
-    console.assert(searchRows.length > 0, 'Should find search results')
-    console.assert(searchRows[0].id === id, 'Search result should have correct id')
-
-    const readText = db.prepare('SELECT text FROM offloads WHERE id = ?').get(id)
-
-    console.assert(readText.text === originalText, 'Read should return original text')
-
-    console.log('[test] testSearchReadRoundtrip passed')
+    assert.throws(() => store.read('missing', 0, 10), /not found/)
   } finally {
-    db.close()
+    cleanup()
   }
-}
-
-async function testFailOpen() {
-  console.log('[test] testFailOpen...')
-
-  const storeDir = join(process.cwd(), '.dsh-offload-test')
-  const dbFile = join(storeDir, 'test.db')
-
-  const db = new DatabaseSync(dbFile)
-
-  try {
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS offloads (
-        id TEXT PRIMARY KEY,
-        tool TEXT NOT NULL,
-        args TEXT NOT NULL,
-        cwd TEXT,
-        timestamp INTEGER NOT NULL,
-        text TEXT NOT NULL,
-        char_count INTEGER NOT NULL,
-        stub TEXT
-      )
-    `)
-
-    await db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS offloads_fts USING fts5(
-        id, tool, args, text, content='offloads', content_rowid='rowid'
-      )
-    `)
-
-    const id = 'error-test-id'
-    const originalText = 'important content'
-
-    await db.prepare('INSERT INTO offloads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, 'test', '{}', process.cwd(), Date.now(), originalText, originalText.length, 'stub')
-
-    await db.prepare('INSERT INTO offloads_fts VALUES (?, ?, ?, ?)').run(id, 'test', '{}', originalText)
-
-    const searchRows = db.prepare('SELECT id FROM offloads_fts WHERE offloads_fts MATCH ? ORDER BY rank LIMIT 5').all('important')
-
-    console.assert(searchRows.length > 0, 'Should find results even with invalid id')
-    console.assert(searchRows[0].id === id, 'Search should return the stored id')
-
-    const readText = db.prepare('SELECT text FROM offloads WHERE id = ?').get(id)
-
-    console.assert(readText.text === originalText, 'Read should return original text')
-
-    console.log('[test] testFailOpen passed')
-  } finally {
-    db.close()
-  }
-}
-
-async function main() {
-  await testThreshold()
-  await testStubGeneration()
-  await testSearchReadRoundtrip()
-  await testFailOpen()
-  console.log('\n✓ All tests passed!')
-}
-
-main().catch(err => {
-  console.error('[test] error:', err)
-  process.exit(1)
 })

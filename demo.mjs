@@ -1,96 +1,46 @@
 #!/usr/bin/env node
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openStore } from './store.js'
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
-import { join, dirname } from 'node:path'
-import { fileURLToPath } from 'url'
-import { DatabaseSync } from 'node:sqlite'
+const dir = mkdtempSync(join(tmpdir(), 'dsh-offload-demo-'))
+const store = openStore({ dir, threshold: 100 })
 
-const __dirname = dirname(fileURLToPath(import.meta.url))
+const mockBash = Array.from({ length: 20000 }, (_, i) => `line ${i}: echo hello`).join('\n')
+console.log(`[demo] mock bash output: ${mockBash.length} characters`)
 
-async function main() {
-  const storeDir = join(process.cwd(), '.dsh-offload')
-  const dbFile = join(storeDir, 'store.db')
-  await mkdir(storeDir, { recursive: true })
-  const threshold = 100
+const offloaded = store.offload({
+  tool: 'bash',
+  args: { command: 'echo hello' },
+  cwd: process.cwd(),
+  text: mockBash,
+})
 
-  console.log('[demo] creating mock 200KB bash output...')
+console.log(`[demo] offloaded as ${offloaded.id}`)
+console.log('\n--- what the model sees ---\n')
+console.log(offloaded.stub)
+console.log('\n--- end stub ---\n')
 
-  const mockBash = 'echo hello\n'.repeat(50000)
+const results = store.search('line 19999', 5)
+console.log(`[demo] offload_search("line 19999") -> ${results.length} result(s)`)
+for (const result of results) console.log(`  - [${result.id}] ${result.tool} (${result.charCount} chars)`)
 
-  console.log(`[demo] generated ${mockBash.length} characters`)
+const page = store.read(offloaded.id, 0, 200)
+console.log(`[demo] offload_read("${offloaded.id}", 0, 200) -> ${page.returned}/${page.totalLines} lines`)
 
-  console.log('[demo] storing to SQLite DB...')
-
-  const db = new DatabaseSync(dbFile)
-
-  try {
-    await db.exec(`
-      CREATE TABLE IF NOT EXISTS offloads (
-        id TEXT PRIMARY KEY,
-        tool TEXT NOT NULL,
-        args TEXT NOT NULL,
-        cwd TEXT,
-        timestamp INTEGER NOT NULL,
-        text TEXT NOT NULL,
-        char_count INTEGER NOT NULL,
-        stub TEXT
-      )
-    `)
-
-    await db.exec(`
-      CREATE VIRTUAL TABLE IF NOT EXISTS offloads_fts USING fts5(
-        id, tool, args, text, content='offloads', content_rowid='rowid'
-      )
-    `)
-
-    const id = Math.random().toString(36).slice(2, 10)
-    const charCount = mockBash.length
-    const stubLinesArray = mockBash.split('\n').slice(0, 20).join('\n')
-    const stub = `[offload ${id}: bash produces ${charCount} chars, following are first ${stubLinesArray.length} lines]\n${stubLinesArray}\n全文已存，用 offload_search("关键词") 或 offload_read("${id}", offset, limit) 取回`
-
-    await db.prepare('INSERT INTO offloads VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(id, 'bash', JSON.stringify(['echo', 'hello']), process.cwd(), Date.now(), mockBash, charCount, stub)
-
-    await db.prepare('INSERT INTO offloads_fts VALUES (?, ?, ?, ?)').run(id, 'bash', JSON.stringify(['echo', 'hello']), mockBash)
-
-    console.log(`[demo] stored with id ${id}`)
-
-    console.log('[demo] showing stub...')
-    console.log('\n--- STUB ---\n')
-    console.log(stub)
-    console.log('\n--- END STUB ---\n')
-
-    console.log('[demo] searching for "hello"...')
-    const searchRows = db.prepare('SELECT id FROM offloads_fts WHERE offloads_fts MATCH ? ORDER BY rank LIMIT 5').all(
-      'hello'
-    )
-    console.log(`Found ${searchRows.length} result(s):`)
-    for (const row of searchRows) {
-      const detail = db.prepare('SELECT id, tool, char_count FROM offloads WHERE id = ?').get(
-        row.id
-      )
-      console.log(`  - [${row.id}] ${detail.tool} (${detail.char_count} chars)`)
-    }
-
-    console.log('\n[demo] reading back with offload_read...')
-    const readText = db.prepare('SELECT text FROM offloads WHERE id = ?').get(searchRows[0].id)
-    const readLines = readText.text.split('\n')
-    const start = 0
-    const end = Math.min(start + 200, readLines.length)
-    const readChunk = readLines.slice(start, end)
-    console.log('First 200 lines:')
-    console.log(readChunk.join('\n'))
-
-    console.log('\n[demo] verifying consistency...')
-    console.log(`Original length: ${mockBash.length}`)
-    console.log(`Read chunk length: ${readChunk.join('\n').length}`)
-
-    console.log('\n[demo] demo completed successfully!')
-  } finally {
-    db.close()
-  }
+const originalFirst200 = mockBash.split('\n').slice(0, 200).join('\n')
+if (page.text !== originalFirst200) {
+  console.error('[demo] FAIL: read-back does not match the original lines')
+  process.exit(1)
 }
 
-main().catch(err => {
-  console.error('[demo] error:', err)
+const tail = store.read(offloaded.id, 19990, 20)
+if (!tail.text.includes('line 19999: echo hello')) {
+  console.error('[demo] FAIL: tail lines missing')
   process.exit(1)
-})
+}
+
+store.close()
+rmSync(dir, { recursive: true, force: true })
+console.log('\n[demo] read-back matches the original output; demo passed')
